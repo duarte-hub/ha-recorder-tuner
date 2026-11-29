@@ -28,7 +28,9 @@ CONFIG_FILE = "configuration.yaml"
 BACKUP_SUFFIX = ".recorder_tuner.bak"
 KEEP_BACKUPS = 5
 
-_TOP_KEY_RE = re.compile(r"^([A-Za-z_][\w]*)\s*:(?:\s|$)")
+# The key may be quoted: missing it would append a second recorder: block, which
+# Home Assistant only warns about.
+_TOP_KEY_RE = re.compile(r"""^\ufeff?(["']?)([A-Za-z_]\w*)\1\s*:(?:\s|$)""")
 
 
 class RecorderYamlError(Exception):
@@ -100,7 +102,7 @@ def _guess_indent(text: str) -> tuple[int, int, int]:
 
 def _find_recorder_block(lines: list[str]) -> tuple[int, int] | None:
     """Return [start, end) line indexes of the top-level recorder block."""
-    starts = [i for i, ln in enumerate(lines) if (m := _TOP_KEY_RE.match(ln)) and m.group(1) == "recorder"]
+    starts = [i for i, ln in enumerate(lines) if (m := _TOP_KEY_RE.match(ln)) and m.group(2) == "recorder"]
     if not starts:
         return None
     if len(starts) > 1:
@@ -146,11 +148,20 @@ def _dump(y: YAML, data: Any) -> str:
     return out if out.endswith("\n") else out + "\n"
 
 
+def _read(path: Path) -> str:
+    """Read without newline translation, so CRLF files stay CRLF."""
+    with path.open(encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
 def _atomic_write(path: Path, text: str) -> None:
+    path = Path(os.path.realpath(path))  # write through symlinks, don't replace them
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())  # survive a power cut right after the rename
         try:
             shutil.copymode(path, tmp)
         except OSError:
@@ -163,7 +174,9 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _backup(path: Path) -> str:
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    # Sub-second part: a second save in the same second must not overwrite a backup.
+    now = time.time_ns()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now // 10**9)) + f"-{now % 10**9:09d}"
     dest = path.with_name(f"{path.name}.{stamp}{BACKUP_SUFFIX}")
     shutil.copy2(path, dest)
     olds = sorted(path.parent.glob(f"{path.name}.*{BACKUP_SUFFIX}"))
@@ -191,7 +204,7 @@ class _Located:
 
 def _locate(config_dir: str) -> _Located:
     cfg = Path(config_dir) / CONFIG_FILE
-    text = cfg.read_text(encoding="utf-8")
+    text = _read(cfg)
     lines = text.splitlines(keepends=True)
     block = _find_recorder_block(lines)
     if block is None:
@@ -210,7 +223,7 @@ def _locate(config_dir: str) -> _Located:
         inc = (cfg.parent / str(value.value)).resolve()
         if not inc.is_file():
             raise RecorderYamlError(f"recorder include file not found: {inc}")
-        inc_text = inc.read_text(encoding="utf-8")
+        inc_text = _read(inc)
         y2 = _yaml(_guess_indent(inc_text))
         inc_root = y2.load(inc_text) if inc_text.strip() else None
         if inc_root is not None and not isinstance(inc_root, dict):
@@ -337,6 +350,9 @@ def apply_changes(
         else:  # absent -> append
             sep = "" if loc.text.endswith("\n") or not loc.text else "\n"
             new_text = loc.text + sep + "\n" + new_block
+
+    if "\r\n" in loc.text:
+        new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
 
     backup = _backup(loc.path)
     _atomic_write(loc.path, new_text)

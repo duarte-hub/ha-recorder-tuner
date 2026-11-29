@@ -54,11 +54,31 @@ async def async_excluded_ids(hass: HomeAssistant) -> list[str]:
 
 async def async_schedule_after_restart(hass: HomeAssistant) -> None:
     """Remember a purge to run once HA has started again."""
+    # Stops a reload of this integration from running the purge before the restart.
+    hass.data.setdefault(DOMAIN, {})["purge_awaiting_restart"] = True
     await _store(hass).async_save({"all_excluded": True, "repack": True})
+
+
+async def async_restart(hass: HomeAssistant) -> None:
+    """Restart HA; if that fails, drop the pending purge so a later boot can't run it."""
+    try:
+        await hass.services.async_call("homeassistant", "restart", {}, blocking=True)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.exception("Restart failed")
+        await _store(hass).async_remove()
+        hass.data[DOMAIN]["purge_awaiting_restart"] = False
+        persistent_notification.async_create(
+            hass,
+            f"Home Assistant did not restart, so the scheduled purge was cancelled: {err}",
+            title="Recorder Tuner",
+            notification_id=NOTIFICATION_ID,
+        )
 
 
 async def async_run_pending(hass: HomeAssistant) -> None:
     """On startup, run a purge scheduled before the restart (if any)."""
+    if hass.data.get(DOMAIN, {}).get("purge_awaiting_restart"):
+        return
     store = _store(hass)
     pending = await store.async_load()
     if not pending:

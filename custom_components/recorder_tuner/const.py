@@ -7,5 +7,3 @@ PANEL_COMPONENT = "recorder-tuner-panel"
 PANEL_TITLE = "Recorder Tuner"
 PANEL_ICON = "mdi:database-cog"
 STATIC_URL = "/recorder_tuner_static"
-
-BACKUP_PREFIX = "configuration.yaml.recorder_tuner"

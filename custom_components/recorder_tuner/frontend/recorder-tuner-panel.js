@@ -49,6 +49,7 @@ class RecorderTunerPanel extends HTMLElement {
     this._confirmSave = false;
     this._confirm = null;
     this._busy = false;
+    this._loadSeq = 0;
   }
 
   set hass(hass) {
@@ -68,27 +69,41 @@ class RecorderTunerPanel extends HTMLElement {
   // ------------------------------------------------------------------ data
 
   async _load() {
+    const seq = ++this._loadSeq;
     this._loading = true;
     this._error = null;
     this._confirmSave = false;
     this._render();
     try {
-      this._data = await this._hass.callWS({ type: "recorder_tuner/analyze", hours: this._hours, limit: 500 });
+      const data = await this._hass.callWS({ type: "recorder_tuner/analyze", hours: this._hours, limit: 500 });
+      if (seq !== this._loadSeq) return; // a newer request replaced this one
+      this._data = data;
       this._resetTicks(true);
     } catch (e) {
+      if (seq !== this._loadSeq) return;
       this._error = e.message || String(e);
     }
     this._loading = false;
     this._render();
   }
 
+  // A noisy entity that is in use is flagged for review instead of being ticked.
   _classify(e) {
+    const c = this._noiseClassify(e);
+    const where = [["automations", "an automation"], ["scripts", "a script"], ["dashboards", "a dashboard"]]
+      .filter(([key]) => e.used_in?.[key]?.length)
+      .map(([, label]) => label);
+    if (!c.suggest || !where.length) return c;
+    return { suggest: false, held: true, reason: `${c.reason} – not ticked, used in ${where.join(", ")}` };
+  }
+
+  _noiseClassify(e) {
     const id = e.entity_id;
     const domain = id.split(".")[0];
     if (e.energy) return { suggest: false, protect: true, reason: "Used by the Energy dashboard" };
     if (["total", "total_increasing"].includes(e.state_class) || PROTECT_DEVICE_CLASSES.has(e.device_class))
       return { suggest: false, protect: true, reason: "Meter/total – needed for long-term statistics" };
-    if (["person", "device_tracker", "zone", "alarm_control_panel", "lock"].includes(domain))
+    if (PRESENCE_DOMAINS.has(domain))
       return { suggest: false, protect: true, reason: "Presence/security history" };
     if (["automation", "script"].includes(domain))
       return { suggest: false, reason: "Automation/script run history – a chatty one may be worth fixing instead" };
@@ -111,6 +126,22 @@ class RecorderTunerPanel extends HTMLElement {
     if (!e.recorded)
       return this._data?.yaml?.domains?.includes(e.entity_id.split(".")[0]) ? ["other", "Excluded by domain"] : ["other", "Excluded by glob/domain rule"];
     return ["recorded", "Recorded"];
+  }
+
+  _usedCell(e) {
+    const kinds = [["automations", "Automation"], ["scripts", "Script"], ["dashboards", "Dashboard"]];
+    const pills = kinds
+      .map(([key, label]) => {
+        const names = e.used_in?.[key] || [];
+        return names.length
+          ? `<span class="pill other" title="${esc(names.join("\n"))}">${label}${names.length > 1 ? ` ×${names.length}` : ""}</span>`
+          : "";
+      })
+      .join("");
+    if (pills) return `<div class="uses">${pills}</div>`;
+    return this._data?.usage_errors?.length
+      ? `<span title="Some configs could not be read">Unknown</span>`
+      : "Not found";
   }
 
   _resetTicks(withSuggestions) {
@@ -176,13 +207,10 @@ class RecorderTunerPanel extends HTMLElement {
       await this._load();
     } catch (e) {
       this._notice = { kind: "error", text: e.message || String(e) };
+      this._confirmSave = false;
       this._busy = false;
       this._render();
     }
-  }
-
-  _excludedIds() {
-    return (this._data?.entities || []).filter((e) => e.in_yaml).map((e) => e.entity_id);
   }
 
   // when: "now" | "after_restart"
@@ -227,7 +255,7 @@ class RecorderTunerPanel extends HTMLElement {
     const curKeep = this._currentKeepDays();
     const rows = (d?.entities || []).map((e) => ({ e, c: this._classify(e), s: this._status(e) }));
     let shown = rows;
-    if (this._filter === "suggested") shown = rows.filter((r) => r.c.suggest || r.e.in_yaml || this._ticked.has(r.e.entity_id));
+    if (this._filter === "suggested") shown = rows.filter((r) => r.c.suggest || (r.c.held && r.e.recorded) || r.e.in_yaml || this._ticked.has(r.e.entity_id));
     else if (this._filter === "chatty") shown = rows.filter((r) => r.e.per_day >= this._threshold || r.e.in_yaml);
     const total = d?.total_per_day || 0;
     const tickedDom = this._tickedDomains;
@@ -251,6 +279,7 @@ class RecorderTunerPanel extends HTMLElement {
                 ${this._actionButton("restart", "Restart only", "Confirm restart")}
               </div>` : ""}
             <button class="x" data-act="dismiss" title="Dismiss">×</button></div>` : ""}
+        ${d?.usage_errors?.length ? `<div class="notice">Couldn't check usage in: ${esc(d.usage_errors.join(", "))}. The "Used in" column may be incomplete.</div>` : ""}
         ${d && !d.yaml.ok ? `<div class="notice error">Can't edit the recorder config: ${esc(d.yaml.error)}</div>` : ""}
 
         <div class="cards">
@@ -280,7 +309,7 @@ class RecorderTunerPanel extends HTMLElement {
             </select>
           </label>
           <label title="recorder: purge_keep_days – how many days of detailed state history to keep. Long-term hourly statistics are kept regardless.">Keep history
-            <input data-ctl="keepdays" type="number" min="1" max="365" step="1" value="${this._keepDays ?? curKeep}"> days
+            <input data-ctl="keepdays" type="number" min="1" max="3650" step="1" value="${this._keepDays ?? curKeep}"> days
             ${keepDays ? `<span class="hint">${keepDays < curKeep ? `≈ ${Math.round((1 - keepDays / curKeep) * 100)}% less state history` : `≈ ${Math.round((keepDays / curKeep - 1) * 100)}% more state history`}</span>` : ""}
           </label>
           <span class="grow"></span>
@@ -311,11 +340,11 @@ class RecorderTunerPanel extends HTMLElement {
         ${this._tab === "domains" ? this._domainTable(domainRows, total) : `<table>
           <thead><tr>
             <th class="cb"></th><th>Entity</th><th class="num">Rows/day</th><th class="num">Share</th>
-            <th>Class</th><th>Status</th><th>Why</th>
+            <th class="cls">Class</th><th title="Automations, scripts and saved dashboards that mention the entity. Auto-generated and strategy dashboards, wildcard cards, scenes, groups and helpers are not checked.">Used in</th><th>Status</th><th class="why">Why</th>
           </tr></thead>
           <tbody>
-            ${this._loading && !d ? `<tr><td colspan="7" class="empty">Querying the recorder…</td></tr>` : ""}
-            ${d && !shown.length ? `<tr><td colspan="7" class="empty">Nothing matches – try "All above threshold" or lower the threshold.</td></tr>` : ""}
+            ${this._loading && !d ? `<tr><td colspan="8" class="empty">Querying the recorder…</td></tr>` : ""}
+            ${d && !shown.length ? `<tr><td colspan="8" class="empty">Nothing matches – try "All above threshold" or lower the threshold.</td></tr>` : ""}
             ${shown.map(({ e, c, s }) => {
               const ticked = this._ticked.has(e.entity_id);
               const locked = !e.in_yaml && !e.recorded;
@@ -326,9 +355,10 @@ class RecorderTunerPanel extends HTMLElement {
                 <td><div class="name">${esc(e.name || e.entity_id)}</div><div class="id">${esc(e.entity_id)}${e.platform ? ` · ${esc(e.platform)}` : ""}</div></td>
                 <td class="num">${fmtInt(e.per_day)}</td>
                 <td class="num"><div class="bar"><span style="width:${Math.min(100, share * 4)}%"></span></div>${share.toFixed(1)}%</td>
-                <td class="muted">${esc([e.device_class, e.unit].filter(Boolean).join(" · "))}</td>
+                <td class="muted cls">${esc([e.device_class, e.unit].filter(Boolean).join(" · "))}</td>
+                <td class="muted">${this._usedCell(e)}</td>
                 <td><span class="pill ${s[0]}">${s[1]}</span></td>
-                <td class="muted">${c.suggest ? "<b>Suggested:</b> " : ""}${esc(c.reason)}</td>
+                <td class="muted why">${c.suggest ? "<b>Suggested:</b> " : ""}${esc(c.reason)}</td>
               </tr>`;
             }).join("")}
           </tbody>
@@ -345,7 +375,7 @@ class RecorderTunerPanel extends HTMLElement {
     return `<table>
       <thead><tr>
         <th class="cb"></th><th>Domain</th><th class="num">Entities</th><th class="num">Rows/day</th><th class="num">Share</th>
-        <th>Status</th><th>Note</th>
+        <th>Status</th><th class="why">Note</th>
       </tr></thead>
       <tbody>
         ${!domainRows.length ? `<tr><td colspan="7" class="empty">${this._loading ? "Querying the recorder…" : "No domains"}</td></tr>` : ""}
@@ -363,7 +393,7 @@ class RecorderTunerPanel extends HTMLElement {
             <td class="num">${fmtInt(x.per_day)}</td>
             <td class="num"><div class="bar"><span style="width:${Math.min(100, share)}%"></span></div>${share.toFixed(1)}%</td>
             <td><span class="pill ${st[0]}">${st[1]}</span></td>
-            <td class="muted">${esc(info.reason)}</td>
+            <td class="muted why">${esc(info.reason)}</td>
           </tr>`;
         }).join("")}
       </tbody>
@@ -392,7 +422,7 @@ class RecorderTunerPanel extends HTMLElement {
     });
     root.querySelector("[data-ctl=keepdays]")?.addEventListener("change", (ev) => {
       const v = Math.round(Number(ev.target.value));
-      this._keepDays = v >= 1 && v <= 365 ? v : this._currentKeepDays();
+      this._keepDays = v >= 1 && v <= 3650 ? v : this._currentKeepDays();
       this._confirmSave = false;
       this._render();
     });
@@ -400,7 +430,7 @@ class RecorderTunerPanel extends HTMLElement {
     root.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => {
       switch (b.dataset.act) {
         case "reload": this._notice = null; this._load(); break;
-        case "suggest": { const keep = this._tickedDomains; this._resetTicks(true); this._tickedDomains = keep; this._render(); break; }
+        case "suggest": { const domains = this._tickedDomains, days = this._keepDays; this._resetTicks(true); this._tickedDomains = domains; this._keepDays = days; this._confirmSave = false; this._render(); break; }
         case "reset": this._resetTicks(false); this._confirmSave = false; this._render(); break;
         case "save": this._confirmSave = true; this._render(); break;
         case "save-cancel": this._confirmSave = false; this._render(); break;
@@ -450,6 +480,7 @@ const STYLE = `
   .bar { display:inline-block; width:50px; height:6px; background:var(--divider-color); border-radius:3px; margin-right:6px; vertical-align:middle; overflow:hidden; }
   .bar span { display:block; height:100%; background:var(--primary-color); }
   .pill { display:inline-block; border-radius:10px; padding:2px 8px; font-size:12px; white-space:nowrap; }
+  .uses { display:flex; flex-wrap:wrap; gap:4px; }
   .pill.recorded { background:var(--divider-color); }
   .pill.excluded { background:rgba(var(--rgb-success-color, 76,175,80), .2); }
   .pill.pending { background:rgba(var(--rgb-warning-color, 255,152,0), .25); }
@@ -469,7 +500,7 @@ const STYLE = `
   .empty { text-align:center; color:var(--secondary-text-color); padding:24px; }
   .foot { color:var(--secondary-text-color); font-size:13px; margin-top:12px; }
   code { font-family:var(--code-font-family, monospace); }
-  @media (max-width: 800px) { th:nth-child(5), td:nth-child(5), th:nth-child(7), td:nth-child(7) { display:none; } }
+  @media (max-width: 800px) { .cls, .why { display:none; } }
 `;
 
 if (!customElements.get("recorder-tuner-panel")) customElements.define("recorder-tuner-panel", RecorderTunerPanel);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -17,12 +18,15 @@ from homeassistant.components.recorder.util import session_scope
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 
-from . import purge, yaml_editor
+from . import purge, usage, yaml_editor
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 _ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+
+# One save at a time: otherwise a rollback could undo another request's edit.
+_SAVE_LOCK = asyncio.Lock()
 
 
 @callback
@@ -52,22 +56,12 @@ def _query_counts(hass: HomeAssistant, since_ts: float) -> dict[str, Any]:
             ),
             {"since": since_ts},
         ).all()
-        total = session.execute(
-            text("SELECT COUNT(*) FROM states WHERE last_updated_ts >= :since"),
-            {"since": since_ts},
-        ).scalar()
         oldest = session.execute(text("SELECT MIN(last_updated_ts) FROM states")).scalar()
     return {
         "rows": [(r[0], int(r[1])) for r in rows],
-        "total": int(total or 0),
+        "total": sum(int(r[1]) for r in rows),
         "oldest": float(oldest) if oldest else None,
     }
-
-
-def _query_known_ids(hass: HomeAssistant) -> list[str]:
-    """Every entity id the recorder has ever stored states for."""
-    with session_scope(hass=hass, read_only=True) as session:
-        return [r[0] for r in session.execute(text("SELECT entity_id FROM states_meta")).all() if r[0]]
 
 
 def _db_size(db_url: str) -> int | None:
@@ -129,10 +123,11 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
 
     try:
         db = await instance.async_add_executor_job(_query_counts, hass, since)
-        known_ids = await instance.async_add_executor_job(_query_known_ids, hass)
-    except Exception as err:  # noqa: BLE001
+        purgeable = await purge.async_excluded_ids(hass)
+    except Exception:  # noqa: BLE001
         _LOGGER.exception("Recorder query failed")
-        connection.send_error(msg["id"], "query_failed", str(err))
+        # Database errors can carry connection details, so they stay in the log.
+        connection.send_error(msg["id"], "query_failed", "Recorder query failed; see the Home Assistant log")
         return
 
     db_size = await hass.async_add_executor_job(_db_size, str(instance.db_url))
@@ -154,6 +149,7 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
         yaml_info = {"ok": False, "error": str(err), "entities": []}
 
     energy = await _energy_entities(hass)
+    used = await usage.async_build(hass)
     registry = er.async_get(hass)
 
     # Hours actually covered (DB may hold less history than requested).
@@ -167,15 +163,19 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     yaml_domains = set(yaml_info.get("domains", []))
     domain_rows: dict[str, int] = {}
     domain_entities: dict[str, int] = {}
+    samples: dict[str, list[str]] = {}
     for st in hass.states.async_all():
         d = st.entity_id.split(".", 1)[0]
         domain_entities[d] = domain_entities.get(d, 0) + 1
+        sample = samples.setdefault(d, [])
+        if len(sample) < 200:
+            sample.append(st.entity_id)
     for entity_id, c in counts.items():
         d = entity_id.split(".", 1)[0]
         domain_rows[d] = domain_rows.get(d, 0) + c
     domains = []
     for d in sorted(set(domain_rows) | set(domain_entities) | yaml_domains):
-        sample = [s.entity_id for s in hass.states.async_all(d)][:200]
+        sample = samples.get(d, [])
         recorded_n = sum(1 for e in sample if is_entity_recorded(hass, e))
         domains.append(
             {
@@ -190,10 +190,8 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
             }
         )
 
-    # Entities the recorder no longer records but still has rows for (any rule).
-    purgeable = [e for e in known_ids if not is_entity_recorded(hass, e)]
-
     ids = [e for e, _ in db["rows"][: msg["limit"]]]
+    yaml_entities = set(yaml_info.get("entities", []))
     for ent in yaml_info.get("entities", []):
         if ent not in counts:
             ids.append(ent)
@@ -215,8 +213,9 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
                 "unit": attrs.get("unit_of_measurement"),
                 "exists": state is not None,
                 "recorded": is_entity_recorded(hass, entity_id),
-                "in_yaml": entity_id in yaml_info.get("entities", []),
+                "in_yaml": entity_id in yaml_entities,
                 "energy": entity_id in energy,
+                "used_in": used.get(entity_id),
             }
         )
 
@@ -232,6 +231,7 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
             "yaml": yaml_info,
             "entities": entities,
             "domains": domains,
+            "usage_errors": used.errors,
             "purgeable": len(purgeable),
             "keep_days_running": getattr(instance, "keep_days", None),
         },
@@ -262,6 +262,11 @@ async def _config_errors(hass: HomeAssistant) -> set[str]:
 @websocket_api.async_response
 async def ws_save(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
     """Write exclude changes to YAML, validate, and roll back on new errors."""
+    async with _SAVE_LOCK:
+        await _save_locked(hass, connection, msg)
+
+
+async def _save_locked(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
     errors_before = await _config_errors(hass)
 
     try:
@@ -286,7 +291,18 @@ async def ws_save(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         connection.send_result(msg["id"], {"changed": False, "file": result.file})
         return
 
-    new_errors = (await _config_errors(hass)) - errors_before
+    try:
+        new_errors = (await _config_errors(hass)) - errors_before
+    except BaseException as err:
+        # Never leave an unvalidated edit behind.
+        await hass.async_add_executor_job(yaml_editor.restore, result.file, result.original_text)
+        if not isinstance(err, Exception):
+            raise
+        _LOGGER.exception("Config check failed to run")
+        connection.send_error(
+            msg["id"], "config_invalid", "The config check could not run, so the edit was rolled back; see the log"
+        )
+        return
     if new_errors:
         await hass.async_add_executor_job(yaml_editor.restore, result.file, result.original_text)
         connection.send_error(
@@ -340,6 +356,7 @@ async def ws_purge(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
             ids = await purge.async_excluded_ids(hass)
             await purge.async_purge_now(hass, ids)
         except Exception as err:  # noqa: BLE001
+            _LOGGER.exception("Purge failed")
             connection.send_error(msg["id"], "purge_failed", str(err))
             return
         connection.send_result(msg["id"], {"queued": len(ids), "restarting": False})
@@ -357,7 +374,4 @@ async def ws_purge(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
 
     await purge.async_schedule_after_restart(hass)
     connection.send_result(msg["id"], {"queued": None, "restarting": True})
-    hass.async_create_task(
-        hass.services.async_call("homeassistant", "restart", {}, blocking=False),
-        f"{DOMAIN}_restart",
-    )
+    hass.async_create_task(purge.async_restart(hass), f"{DOMAIN}_restart")
