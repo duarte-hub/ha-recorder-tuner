@@ -7,6 +7,7 @@ Find the entities that are bloating your recorder database, tick the ones you do
 ## What it does
 
 - **Measures** how many state rows each entity wrote over a window you choose (6 h – 7 days). It runs one `GROUP BY` query against the recorder database (SQLite, MariaDB or PostgreSQL).
+- **Sizes** (**Calculate sizes** button): estimates how much of the database each entity and domain occupies, over all stored history and statistics (hover for the split), and sorts by it. The 100 largest are listed even if they were quiet in the window. These are estimates from row counts and stored text, not exact on-disk sizes, and they won't add up to the database file size.
 - **Suggests** exclusions using a rows/day threshold you set, with a reason for each:
   - Ticked by default: electrical detail (voltage, current, power factor, apparent/reactive power), signal strength, sound level, and diagnostic noise (packet counters, kernel pressure, load averages, raw memory figures, throughput, uptime). Also anything 5× over the threshold.
   - Never suggested 🔒: anything used by the **Energy dashboard**, meter/total sensors (`state_class: total`/`total_increasing`, energy/gas/water/monetary), and person/device_tracker/zone/lock/alarm entities.

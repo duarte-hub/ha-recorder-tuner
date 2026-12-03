@@ -18,7 +18,7 @@ from homeassistant.components.recorder.util import session_scope
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 
-from . import purge, usage, yaml_editor
+from . import purge, sizes, usage, yaml_editor
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,6 +62,12 @@ def _query_counts(hass: HomeAssistant, since_ts: float) -> dict[str, Any]:
         "total": sum(int(r[1]) for r in rows),
         "oldest": float(oldest) if oldest else None,
     }
+
+
+def _query_sizes(hass: HomeAssistant) -> dict[str, dict[str, int]]:
+    """Estimated bytes per entity over all history (runs in the recorder executor)."""
+    with session_scope(hass=hass, read_only=True) as session:
+        return sizes.estimate(lambda sql: session.execute(text(sql)).all())
 
 
 def _db_size(db_url: str) -> int | None:
@@ -112,6 +118,7 @@ async def _energy_entities(hass: HomeAssistant) -> set[str]:
         vol.Required("type"): f"{DOMAIN}/analyze",
         vol.Optional("hours", default=24): vol.All(vol.Coerce(float), vol.Range(min=1, max=24 * 31)),
         vol.Optional("limit", default=400): vol.All(vol.Coerce(int), vol.Range(min=10, max=5000)),
+        vol.Optional("sizes", default=False): bool,
     }
 )
 @websocket_api.async_response
@@ -124,6 +131,8 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     try:
         db = await instance.async_add_executor_job(_query_counts, hass, since)
         purgeable = await purge.async_excluded_ids(hass)
+        # Scans the whole history, so only when asked for.
+        size_map = await instance.async_add_executor_job(_query_sizes, hass) if msg["sizes"] else None
     except Exception:  # noqa: BLE001
         _LOGGER.exception("Recorder query failed")
         # Database errors can carry connection details, so they stay in the log.
@@ -173,13 +182,20 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     for entity_id, c in counts.items():
         d = entity_id.split(".", 1)[0]
         domain_rows[d] = domain_rows.get(d, 0) + c
+    total_bytes = {e: s["history"] + s["statistics"] for e, s in (size_map or {}).items()}
+    domain_bytes: dict[str, int] = {}
+    for entity_id, size in total_bytes.items():
+        d = entity_id.split(".", 1)[0]
+        domain_bytes[d] = domain_bytes.get(d, 0) + size
+
     domains = []
-    for d in sorted(set(domain_rows) | set(domain_entities) | yaml_domains):
+    for d in sorted(set(domain_rows) | set(domain_entities) | set(domain_bytes) | yaml_domains):
         sample = samples.get(d, [])
         recorded_n = sum(1 for e in sample if is_entity_recorded(hass, e))
         domains.append(
             {
                 "domain": d,
+                "size": domain_bytes.get(d, 0) if size_map is not None else None,
                 "count": domain_rows.get(d, 0),
                 "per_day": round(domain_rows.get(d, 0) * per_day, 1),
                 "entities": domain_entities.get(d, 0),
@@ -195,6 +211,10 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     for ent in yaml_info.get("entities", []):
         if ent not in counts:
             ids.append(ent)
+    # Large entities may be quiet in the chosen window; list them too.
+    listed = set(ids)
+    largest = sorted(total_bytes, key=total_bytes.get, reverse=True)[:100]
+    ids.extend(e for e in largest if e not in listed)
 
     entities = []
     for entity_id in ids:
@@ -204,6 +224,7 @@ async def ws_analyze(hass: HomeAssistant, connection: websocket_api.ActiveConnec
         entities.append(
             {
                 "entity_id": entity_id,
+                "size": size_map.get(entity_id, {"history": 0, "statistics": 0}) if size_map is not None else None,
                 "count": counts.get(entity_id, 0),
                 "per_day": round(counts.get(entity_id, 0) * per_day, 1),
                 "name": attrs.get("friendly_name") or (reg.name or reg.original_name if reg else None),
